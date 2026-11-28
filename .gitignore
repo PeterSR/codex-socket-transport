@@ -1,0 +1,10 @@
+/codex-send
+/codex-send.exe
+/dist/
+*.test
+*.prof
+/coverage.out
+*.tmp
+/.env
+/.env.*
+/.codex/
