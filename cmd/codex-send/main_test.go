@@ -63,6 +63,8 @@ func TestSendFailed(t *testing.T) {
 		{"rpc invalid params", []string{"--remote", queueServer(t, "rejected"), "--thread-id", id, "--message", "x", "--client-id", "c1"}, `{"status":"failed","clientMessageId":"c1"}`},
 		{"empty message", []string{"--remote", unreachable, "--thread-id", id, "--message", "  "}, `{"status":"failed"}`},
 		{"bad flag", []string{"--bogus", "--json"}, `{"status":"failed"}`},
+		{"bad flag with client id", []string{"--bogus", "--client-id=c9", "--json"}, `{"status":"failed","clientMessageId":"c9"}`},
+		{"bad flag then client id value", []string{"--bogus", "--client-id", "c8"}, `{"status":"failed","clientMessageId":"c8"}`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -76,8 +78,7 @@ func TestSendFailed(t *testing.T) {
 
 func TestSendRPCErrorMessage(t *testing.T) {
 	_, err := runCLI(t, "", "send", "--json", "--remote", queueServer(t, "rejected"), "--thread-id", id, "--message", "x")
-	want := `queue on thread "` + id + `": queue/add: App Server RPC -32602: bad target`
-	want = strings.Replace(want, "queue/add", "thread/queue/add", 1)
+	want := `queue on thread "` + id + `": thread/queue/add: App Server RPC -32602: bad target`
 	if err == nil || err.Error() != want {
 		t.Fatalf("got %v", err)
 	}
@@ -172,5 +173,94 @@ func TestTimeoutFlag(t *testing.T) {
 	}
 	if _, err := runCLI(t, "", "probe", "--timeout", "0s"); err == nil {
 		t.Fatal("zero timeout accepted")
+	}
+}
+
+func TestFlagValueIsNotJSON(t *testing.T) {
+	// "--json" here is the value of --message, not a flag, so no JSON output.
+	got, err := runCLI(t, "", "send", "--bogus", "--message", "--json")
+	if err == nil || got != "" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestLastJSONFlagWinsAfterFlagError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		json bool
+	}{
+		{"false after true", []string{"--json", "--bogus", "--json=false"}, false},
+		{"true after false", []string{"--json=false", "--bogus", "--json"}, true},
+		{"single dash false", []string{"--bogus", "-json=false"}, false},
+		{"bare after false", []string{"--bogus", "--json=false", "--json"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := runCLI(t, "", append([]string{"send"}, tc.args...)...)
+			if err == nil || (got != "") != tc.json {
+				t.Fatalf("got %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestDisplayReplacesUnsafeRunes(t *testing.T) {
+	in := "a\x1b[31mb\u202ec\u2066d\u200be\u0085f"
+	if got, want := display(in), "a [31mb c d e f"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestMalformedThreadID(t *testing.T) {
+	_, err := runCLI(t, "", "read", "--thread-id", "nope")
+	if err == nil || err.Error() != "--thread-id must be a UUID" {
+		t.Fatalf("got %v", err)
+	}
+	_, err = runCLI(t, "", "read")
+	if err == nil || !strings.HasPrefix(err.Error(), "specify either") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestListTextOutput(t *testing.T) {
+	addr := fakeserver.New(t, func(ws *websocket.Conn, req fakeserver.Request) {
+		if req.Method == "thread/list" {
+			fakeserver.Respond(ws, req.ID, map[string]any{"data": []map[string]any{{
+				"id": id, "name": "bad\x1b[31m\tname", "cwd": "/work", "status": map[string]any{"type": "idle"},
+			}}})
+		}
+	})
+	got, err := runCLI(t, "", "list", "--remote", addr)
+	if err != nil || strings.ContainsAny(got, "\x1b") {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "ID") || !strings.Contains(lines[1], "bad [31m name") || !strings.Contains(lines[1], "idle") {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestSendByThreadName(t *testing.T) {
+	addr := fakeserver.New(t, func(ws *websocket.Conn, req fakeserver.Request) {
+		switch req.Method {
+		case "thread/list":
+			fakeserver.Respond(ws, req.ID, map[string]any{"data": []map[string]any{{"id": id, "name": "Build monitor"}}})
+		case "thread/loaded/list":
+			fakeserver.Respond(ws, req.ID, map[string]any{"data": []string{}})
+		case "thread/queue/add":
+			if req.Params["threadId"] != id {
+				t.Errorf("queued on %v", req.Params["threadId"])
+			}
+			fakeserver.Respond(ws, req.ID, map[string]any{"queuedSubmission": map[string]any{"id": "sub-2", "clientUserMessageId": req.Params["clientUserMessageId"]}})
+		}
+	})
+	got, err := runCLI(t, "", "send", "--json", "--remote", addr, "--thread", "Build monitor", "--message", "x", "--client-id", "c1")
+	want := `{"status":"queued","clientMessageId":"c1","submissionId":"sub-2"}` + "\n"
+	if err != nil || got != want {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	got, err = runCLI(t, "", "send", "--json", "--remote", addr, "--thread", "Missing", "--message", "x", "--client-id", "c1")
+	if err == nil || got != `{"status":"failed","clientMessageId":"c1"}`+"\n" {
+		t.Fatalf("got %q, %v", got, err)
 	}
 }

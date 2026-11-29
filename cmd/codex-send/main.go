@@ -9,10 +9,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	codexsock "github.com/PeterSR/codex-socket-transport"
 )
@@ -21,10 +23,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil {
-		if !errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
+		fmt.Fprintln(os.Stderr, display(err.Error()))
+		os.Exit(1)
 	}
 }
 
@@ -33,12 +33,14 @@ const usage = `Usage: codex-send COMMAND [flags]
 Commands:
   list [--loaded]                         list threads
   read   --thread-id UUID                 print one thread as JSON
-  (read, send, steer, rename also accept --thread ID_OR_NAME instead of --thread-id)
   probe                                   check that the server responds
   send   --thread-id UUID --message TEXT  queue a message (or --stdin)
   steer  --thread-id UUID --turn ID --message TEXT
   rename --thread-id UUID NAME
   help, --version
+
+read, send, steer and rename also accept --thread ID_OR_NAME instead of
+--thread-id.
 
 Common flags: --remote unix://PATH, --json, --timeout DURATION (default 10s)
 `
@@ -61,7 +63,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	f.SetOutput(io.Discard)
 	remote := f.String("remote", "unix://", "App Server Unix endpoint")
 	jsonOutput := f.Bool("json", false, "output JSON")
-	timeout := f.Duration("timeout", 10*time.Second, "limit for the whole operation, including connecting")
+	timeout := f.Duration("timeout", 10*time.Second, "limit for the operation after reading standard input, including connecting")
 	var loaded, resume, stdin bool
 	var target, id, turn, message, clientID string
 	switch command {
@@ -101,14 +103,35 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 		// Flags after the failing one were never parsed, so look for --json
 		// and --client-id by hand to keep the JSON contract.
-		for i, a := range args[1:] {
-			switch a {
-			case "--json", "-json", "--json=true", "-json=true":
-				*jsonOutput = true
-			case "--client-id", "-client-id":
-				if i+2 < len(args) {
-					clientID = args[i+2]
+		// Best effort: skip the value of a flag that takes one.
+		rest := args[1:]
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			if a == "--" {
+				break
+			}
+			if !strings.HasPrefix(a, "-") {
+				continue
+			}
+			name, value, hasValue := strings.Cut(trimDashes(a), "=")
+			switch {
+			case name == "json":
+				// The last occurrence wins, like the flag package.
+				if !hasValue {
+					*jsonOutput = true
+				} else if b, perr := strconv.ParseBool(value); perr == nil {
+					*jsonOutput = b
 				}
+			case name == "client-id":
+				if !hasValue && i+1 < len(rest) {
+					value = rest[i+1]
+				}
+				clientID = value
+				if !hasValue {
+					i++
+				}
+			case !hasValue && valueFlags[name]:
+				i++
 			}
 		}
 		return fail(err)
@@ -121,8 +144,11 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	switch command {
 	case "read", "send", "steer", "rename":
-		if (target == "") == (id == "") || id != "" && !codexsock.ValidThreadID(id) {
+		if (target == "") == (id == "") {
 			return fail(errors.New("specify either --thread ID_OR_NAME or --thread-id UUID"))
+		}
+		if id != "" && !codexsock.ValidThreadID(id) {
+			return fail(errors.New("--thread-id must be a UUID"))
 		}
 	}
 	if stdin {
@@ -208,7 +234,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		if *jsonOutput {
 			return encode(map[string]string{"turnId": got})
 		}
-		_, err = fmt.Fprintf(out, "Steering accepted for turn %s\n", got)
+		_, err = fmt.Fprintf(out, "Steering accepted for turn %s\n", display(got))
 		return err
 	case "send":
 		res, err := c.Queue(ctx, id, codexsock.Message{Text: message, ClientMessageID: clientID}, codexsock.QueueOptions{Resume: resume})
@@ -217,21 +243,37 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 				return writeErr
 			}
 		} else if res.Status == codexsock.QueueAccepted {
-			fmt.Fprintf(out, "Queued %s on %s\n", res.SubmissionID, id)
+			fmt.Fprintf(out, "Queued %s on %s\n", display(res.SubmissionID), id)
 			if res.ResumeError != "" {
-				fmt.Fprintf(out, "Resume warning: %s\n", res.ResumeError)
+				fmt.Fprintf(out, "Resume warning: %s\n", display(res.ResumeError))
 			}
 		} else if res.Status == codexsock.QueueUnknown {
-			fmt.Fprintf(out, "Queue outcome unknown for client message %s\n", res.ClientMessageID)
+			fmt.Fprintf(out, "Queue outcome unknown for client message %s\n", display(res.ClientMessageID))
 		}
 		return err
 	}
 	return nil
 }
 
+// valueFlags names the flags that consume the next argument as their value.
+var valueFlags = map[string]bool{
+	"remote": true, "timeout": true, "thread": true, "thread-id": true,
+	"message": true, "turn": true, "client-id": true,
+}
+
+// trimDashes removes one or two leading dashes from a flag argument.
+func trimDashes(a string) string {
+	if s, ok := strings.CutPrefix(a, "--"); ok {
+		return s
+	}
+	return strings.TrimPrefix(a, "-")
+}
+
+// display replaces control and Unicode format characters (such as bidi
+// overrides) so server-provided text cannot disturb the terminal.
 func display(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 32 || r >= 127 && r < 160 {
+		if r < 32 || r >= 127 && r < 160 || unicode.Is(unicode.Cf, r) {
 			return ' '
 		}
 		return r

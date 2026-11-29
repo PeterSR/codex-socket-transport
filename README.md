@@ -18,9 +18,9 @@ codex-send rename --thread 'Build monitor' 'Release monitor'
 ```
 
 All commands accept `--remote unix:///path/to/server.sock` and `--timeout
-DURATION`, which limits the whole operation including connecting (default
-`10s`). `codex-send --version` and `codex-send help` print the version and
-usage. The default `unix://` resolves to
+DURATION`, which limits the operation after standard input has been read,
+including connecting (default `10s`). `codex-send --version` and `codex-send
+help` print the version and usage. The default `unix://` resolves to
 `app-server-control/app-server-control.sock` under `CODEX_HOME` or `~/.codex`.
 For the Go API, use `codexsock.Dial` and close the client when finished. It
 supports concurrent calls and leaves reconnects to the caller.
@@ -38,8 +38,7 @@ supports concurrent calls and leaves reconnects to the caller.
   outcome exits nonzero. Check the thread before sending again.
 - `steer --thread-id UUID --turn TURN_ID --message TEXT` targets a known active
   turn. Ordinary sends use the queue.
-- The App Server has no verified passive registration or per-message delivery
-  receipts in 0.172.0.
+- The App Server has no per-message delivery receipts in 0.172.0.
 
 In the Go API, `Config.Timeout` limits each call, not a whole operation. Bound
 an operation with the deadline of the context you pass in. Name lookup and
@@ -53,4 +52,4 @@ interface against the same server.
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).

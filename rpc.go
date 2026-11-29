@@ -33,8 +33,9 @@ import (
 const modulePath = "github.com/PeterSR/codex-socket-transport"
 
 // Version returns the version of this module as recorded in the running
-// binary's build information, or "dev" when none is available (for example in
-// a local build or under go test).
+// binary's build information. A build reports a VCS-derived version: a tag, or
+// a pseudo-version that may end in +dirty. It returns "dev" when no version is
+// recorded, for example under go test.
 func Version() string {
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
@@ -75,8 +76,15 @@ type Config struct {
 	Timeout time.Duration
 }
 
-// Client is an initialized connection to an App Server. Create it with Dial. Calls can run concurrently. After
-// the connection closes, use Dial again; the client never replays requests.
+// Client is an initialized connection to an App Server. Create it with Dial.
+// Calls can run concurrently. After the connection closes, use Dial again; the
+// client never replays requests.
+//
+// All calls share one connection. If the context of a call expires while its
+// request is being written, the WebSocket library closes the whole connection,
+// which fails every concurrent call. A call whose context expires while it
+// waits for the write lock is reported as sent (so Queue reports an unknown
+// outcome), which is pessimistic but safe.
 type Client struct {
 	ws        *websocket.Conn
 	timeout   time.Duration
@@ -157,6 +165,9 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	// A refused upgrade leaves the transport's idle connection behind. A
+	// successful one is hijacked, so this affects only failed dials.
+	defer httpClient.CloseIdleConnections()
 	ws, _, err := websocket.Dial(ctx, "ws://localhost/", &websocket.DialOptions{HTTPClient: httpClient})
 	if err != nil {
 		return nil, fmt.Errorf("connect to App Server at %q: %w", path, err)
@@ -187,7 +198,10 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		c.closeErr = c.ws.CloseNow()
+		// The server or the reader may already have dropped the connection.
+		if err := c.ws.CloseNow(); !errors.Is(err, net.ErrClosed) {
+			c.closeErr = err
+		}
 	})
 	<-c.done
 	return c.closeErr
@@ -271,6 +285,9 @@ func (c *Client) call(ctx context.Context, method string, params, out any) (bool
 		return false, err
 	}
 	if err := c.ws.Write(ctx, websocket.MessageText, data); err != nil {
+		if c.closed.Load() {
+			return true, fmt.Errorf("%s: %w", method, ErrClosed)
+		}
 		return true, fmt.Errorf("%s write: %w", method, err)
 	}
 	var res reply

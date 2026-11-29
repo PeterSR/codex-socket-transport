@@ -27,6 +27,8 @@ type Request struct {
 // ends.
 func New(t *testing.T, handle func(*websocket.Conn, Request)) string {
 	t.Helper()
+	// t.TempDir paths embed the test name and can exceed the Unix socket path
+	// length limit (about 108 bytes), so use a short directory instead.
 	dir, err := os.MkdirTemp("", "cs-")
 	if err != nil {
 		t.Fatal(err)
