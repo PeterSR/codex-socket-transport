@@ -4,7 +4,7 @@
 
 A small Go library and command-line tool for local programs that need to find Codex sessions and queue messages for them through Codex's shared App Server, such as build watchers, deploy scripts and automation. The App Server is both the transport and the authority for thread operations.
 
-The package does not start or supervise Codex sessions and does not touch session files. The design follows the shape of `claude-code-socket-transport`.
+The package does not start or supervise Codex sessions and does not touch session files. The design follows the shape of [`claude-code-socket-transport`](https://github.com/PeterSR/claude-code-socket-transport).
 
 ## API
 
@@ -40,7 +40,7 @@ The executable is `codex-send`, named to avoid colliding with the Codex CLI.
 - `codex-send send --thread-id UUID | --thread ID_OR_NAME --message TEXT | --stdin [--resume] [--client-id ID]`
 - `codex-send steer --thread-id UUID --turn TURN_ID --message TEXT | --stdin`
 - `codex-send rename --thread-id UUID | --thread ID_OR_NAME NAME`
-- Common flags: `--remote unix://PATH`, `--json`, and `--timeout DURATION` for the whole operation, including connecting (default 10s).
+- Common flags: `--remote unix://PATH`, `--json`, and `--timeout DURATION`, which bounds the operation after standard input has been read, including connecting (default 10s).
 
 `send --json` always prints a `QueueResult` with status `queued`, `failed` or `unknown`, and exits nonzero for the last two. Queue and steer stay distinct commands so a caller knowingly selects queued or active-turn semantics.
 
@@ -48,7 +48,7 @@ The executable is `codex-send`, named to avoid colliding with the Codex CLI.
 
 The App Server accepts WebSocket connections over its Unix socket, including the HTTP Upgrade handshake. Messages are JSON-RPC objects. A connection begins with `initialize`, followed by the `initialized` notification, and the client identifies itself as `codex-socket-transport` with its module version. Each request has an ID and receives a result or an error.
 
-The client dials the Unix socket under a WebSocket handshake with a single reader goroutine that dispatches responses by request ID. Frames are limited to 4 MiB. Notifications and server requests are ignored, so the client never subscribes to approvals or dynamic tools. `Close` fails pending calls with `ErrClosed` and waits for the reader to stop. The client never reconnects and never replays a request.
+The client dials the Unix socket under a WebSocket handshake with a single reader goroutine that dispatches responses by request ID. Frames are limited to 4 MiB. Notifications and server requests are ignored, so the client never subscribes to approvals or dynamic tools. `Close` fails pending calls with `ErrClosed` and waits for the reader to stop. The client never reconnects and never replays a request. Resume may subscribe the connection to that thread's events, and a notification larger than the 4 MiB frame limit closes the connection, so a long-lived client should expect to dial again.
 
 Methods used:
 

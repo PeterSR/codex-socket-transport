@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +24,10 @@ import (
 	"github.com/coder/websocket/wsjson"
 )
 
-const testID = "00000000-0000-7000-a000-000000000001"
+const (
+	testID  = "00000000-0000-7000-a000-000000000001"
+	testID2 = "00000000-0000-7000-a000-000000000002"
+)
 
 type testRequest = fakeserver.Request
 
@@ -30,6 +35,40 @@ var (
 	fakeServer = fakeserver.New
 	respond    = fakeserver.Respond
 )
+
+func TestFailedDialsDoNotLeakGoroutines(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "s.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := &http.Server{Handler: http.NotFoundHandler()}
+	go hs.Serve(ln)
+	defer hs.Close()
+	dial := func() {
+		if _, err := Dial(context.Background(), Config{Address: "unix://" + sock, Timeout: 2 * time.Second}); err == nil {
+			t.Fatal("dial against 404 server succeeded")
+		}
+	}
+	dial() // warm up lazily started goroutines
+	settle := func() int {
+		n := runtime.NumGoroutine()
+		for range 50 {
+			time.Sleep(20 * time.Millisecond)
+			if m := runtime.NumGoroutine(); m < n {
+				n = m
+			}
+		}
+		return n
+	}
+	before := settle()
+	for range 50 {
+		dial()
+	}
+	if after := settle(); after > before+5 {
+		t.Fatalf("goroutines grew from %d to %d after failed dials", before, after)
+	}
+}
 
 func TestConcurrentCallsAndPagination(t *testing.T) {
 	var waiting *testRequest
@@ -39,7 +78,7 @@ func TestConcurrentCallsAndPagination(t *testing.T) {
 			if req.Params["cursor"] == nil {
 				respond(ws, req.ID, map[string]any{"data": []Thread{{ID: testID, Name: "duplicate"}}, "nextCursor": "two"})
 			} else {
-				respond(ws, req.ID, map[string]any{"data": []Thread{{ID: "second", Name: "duplicate"}}})
+				respond(ws, req.ID, map[string]any{"data": []Thread{{ID: testID2, Name: "duplicate"}}})
 			}
 		case "thread/loaded/list":
 			respond(ws, req.ID, map[string]any{"data": []string{}})
@@ -63,7 +102,7 @@ func TestConcurrentCallsAndPagination(t *testing.T) {
 		t.Fatalf("lookup: %v", err)
 	}
 	var wg sync.WaitGroup
-	for _, id := range []string{testID, "second"} {
+	for _, id := range []string{testID, testID2} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

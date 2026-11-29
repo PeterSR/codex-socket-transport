@@ -87,7 +87,11 @@ func (c *Client) ListThreads(ctx context.Context, opt ListOptions) ([]Thread, er
 	}
 	threads := make([]Thread, 0, len(ids))
 	for _, id := range ids {
-		thread, err := c.ReadThread(ctx, id)
+		thread := Thread{ID: id}
+		var err error
+		if ValidThreadID(id) {
+			thread, err = c.ReadThread(ctx, id)
+		}
 		if err != nil {
 			var rpc *RPCError
 			if !errors.As(err, &rpc) || rpc.Code != -32602 {
@@ -172,13 +176,16 @@ func (c *Client) Probe(ctx context.Context) error {
 }
 
 // ReadThread returns the metadata of the thread with the given ID, without
-// its turns.
+// its turns. It rejects an invalid thread ID before contacting the server.
 func (c *Client) ReadThread(ctx context.Context, id string) (Thread, error) {
+	if !ValidThreadID(id) {
+		return Thread{}, errors.New("read requires a thread UUID")
+	}
 	var res struct {
 		Thread Thread `json:"thread"`
 	}
 	_, err := c.call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &res)
-	if err == nil && (id == "" || !strings.EqualFold(res.Thread.ID, id)) {
+	if err == nil && !strings.EqualFold(res.Thread.ID, id) {
 		err = errors.New("thread/read returned no matching thread ID")
 	}
 	return res.Thread, err
